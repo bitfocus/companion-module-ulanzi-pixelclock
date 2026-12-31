@@ -54,8 +54,9 @@ export class InstanceBase {
 	setPresetDefinitions(p) {
 		this.presets = p
 	}
-	saveConfig(config) {
+	saveConfig(config, secrets) {
 		this.savedConfig = config
+		this.savedSecrets = secrets
 	}
 	setVariableValues(v) {
 		Object.assign(this.values, v)

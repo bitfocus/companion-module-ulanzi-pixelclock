@@ -5,7 +5,7 @@
 // Every request is logged; GET /__requests returns the log as JSON.
 import http from 'node:http'
 
-export function createMockClock({ flavour = 'ng', board = 'esp32', quiet = false } = {}) {
+export function createMockClock({ flavour = 'ng', board = 'esp32', quiet = false, auth = null } = {}) {
 	const state = {
 		requests: [],
 		pushed: {},
@@ -46,6 +46,11 @@ export function createMockClock({ flavour = 'ng', board = 'esp32', quiet = false
 			const ok = () => send(200, { ok: true })
 
 			if (url.pathname === '/__requests') return send(200, state.requests)
+			if (auth) {
+				// AWTRIX NG with HTTP auth on: Basic credentials on every request
+				const expected = 'Basic ' + Buffer.from(`${auth.user}:${auth.pass}`).toString('base64')
+				if (req.headers.authorization !== expected) return send(401, { error: 'Unauthorized' })
+			}
 			const route = `${req.method} ${url.pathname}`
 
 			if (flavour === 'ng') {

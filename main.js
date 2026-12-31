@@ -30,10 +30,13 @@ class PixelClockInstance extends InstanceBase {
 		this.appTags = new Map() // app -> what it shows: { kind: 'timer' | 'speaker' | 'live' | ..., ... }
 		this.message = null // { text, until } while a message is on the clock
 		this.lastErrorLog = 0
+		this.secrets = {}
+		this.connGen = 0 // bumped whenever a connection is started or torn down
 	}
 
-	async init(config) {
+	async init(config, _isFirstInit, secrets) {
 		this.config = { ...DEFAULTS, ...config }
+		this.secrets = secrets ?? {}
 
 		this.genericTimer = new GenericTimer()
 		this.queue = new ScreenQueue(
@@ -56,8 +59,9 @@ class PixelClockInstance extends InstanceBase {
 	}
 
 	async destroy() {
+		this.connGen++
 		clearInterval(this.timerInterval)
-		clearInterval(this.pollTimer)
+		clearTimeout(this.pollTimer)
 		clearTimeout(this.reconnectTimer)
 		clearTimeout(this.messageTimer)
 		this.live?.destroy()
@@ -65,18 +69,22 @@ class PixelClockInstance extends InstanceBase {
 		this.driver = null
 	}
 
-	async configUpdated(config) {
+	async configUpdated(config, secrets) {
 		await this.destroyConnection()
 		this.config = { ...DEFAULTS, ...config }
+		this.secrets = secrets ?? {}
 		this.queue.reset()
 		this.timerInterval = setInterval(() => this.timerTick(), TIMER_TICK_MS)
 		await this.connect()
 	}
 
 	async destroyConnection() {
+		this.connGen++
 		clearInterval(this.timerInterval)
-		clearInterval(this.pollTimer)
+		clearTimeout(this.pollTimer)
 		clearTimeout(this.reconnectTimer)
+		clearTimeout(this.messageTimer)
+		this.message = null
 		this.live.stopLoop()
 		this.driver?.destroy?.()
 		this.driver = null
@@ -106,12 +114,16 @@ class PixelClockInstance extends InstanceBase {
 			host: (this.config.host || '').trim(),
 			port: this.config.port,
 			user: this.config.user,
-			pass: this.config.pass,
+			pass: this.secrets?.pass ?? '',
 		}
 	}
 
 	async connect() {
 		clearTimeout(this.reconnectTimer)
+		// Detecting and probing take seconds: if the connection is torn down or restarted
+		// meanwhile, this attempt must stop and leave no driver or timers behind.
+		const gen = ++this.connGen
+		const stale = () => gen !== this.connGen
 		if (!['awtrixng', 'tc002stock', 'auto'].includes(this.config.firmware)) {
 			this.updateStatus(InstanceStatus.BadConfig, 'Choose the firmware on the clock')
 			return
@@ -125,29 +137,38 @@ class PixelClockInstance extends InstanceBase {
 		if (this.config.firmware === 'auto') {
 			// A connection made before the firmware had to be chosen: detect it once and save it
 			const found = await detectFirmware(this.target)
+			if (stale()) return
 			if (!found) {
 				this.updateStatus(InstanceStatus.ConnectionFailure, 'No AWTRIX NG or TC002 found at this address')
 				this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_MS)
 				return
 			}
 			this.config = { ...this.config, firmware: found }
-			this.saveConfig(this.config)
+			this.saveConfig(this.config, this.secrets)
 		}
 		const driver = createDriver(this.config.firmware, this.target)
 
 		this.driver = driver
+		const abandon = () => {
+			driver.destroy?.()
+			if (this.driver === driver) this.driver = null
+		}
 		try {
-			this.applyDeviceState(await driver.probe())
+			const state = await driver.probe()
+			if (stale()) return abandon()
+			this.applyDeviceState(state)
 			this.connected = true
 			this.updateStatus(InstanceStatus.Ok)
 			this.log('info', `Connected: ${driver.label} ${this.deviceState.version} on ${this.deviceState.board}`)
 		} catch (e) {
+			if (stale()) return abandon()
 			this.connected = false
 			if (e.status === 401) {
 				this.updateStatus(InstanceStatus.BadConfig, 'Wrong username or password')
 			} else {
 				// Answering, but as the other firmware? Say so instead of a bare HTTP error
 				const found = await detectFirmware(this.target)
+				if (stale()) return abandon()
 				if (found && found !== this.config.firmware) {
 					this.updateStatus(
 						InstanceStatus.BadConfig,
@@ -165,16 +186,24 @@ class PixelClockInstance extends InstanceBase {
 		this.startPolling()
 	}
 
+	/** Poll, then schedule the next poll once this one is done, so polls never overlap. */
 	startPolling() {
-		clearInterval(this.pollTimer)
+		clearTimeout(this.pollTimer)
+		const gen = this.connGen
 		const ms = Math.max(1, Number(this.config.pollInterval) || 5) * 1000
-		this.pollTimer = setInterval(() => this.poll(), ms)
+		this.pollTimer = setTimeout(async () => {
+			await this.poll()
+			if (gen === this.connGen) this.startPolling()
+		}, ms)
 	}
 
 	async poll() {
-		if (!this.driver) return
+		const driver = this.driver
+		if (!driver) return
 		try {
-			this.applyDeviceState(await this.driver.poll())
+			const state = await driver.poll()
+			if (this.driver !== driver) return // the connection changed meanwhile
+			this.applyDeviceState(state)
 			if (!this.connected) {
 				this.connected = true
 				this.updateStatus(InstanceStatus.Ok)
@@ -182,6 +211,7 @@ class PixelClockInstance extends InstanceBase {
 				this.checkFeedbacks('connected')
 			}
 		} catch (e) {
+			if (this.driver !== driver) return
 			if (this.connected) {
 				this.connected = false
 				this.updateStatus(InstanceStatus.ConnectionFailure, e.message)

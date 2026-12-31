@@ -337,3 +337,83 @@ test('Speaker Timer: duration - elapsed, wrap-up bar and colours, variables, pre
 	assert.equal(inst.values.speaker_remaining_ms, '')
 	assert.equal(inst.genericTimer.state, 'running', 'HIDE only hides: the elapsed time keeps counting')
 })
+
+test('HTTP auth: the password comes from the secrets, and survives saving a detected firmware', async () => {
+	const mock = createMockClock({ flavour: 'ng', quiet: true, auth: { user: 'admin', pass: 's3cret' } })
+	const port = await listen(mock.server)
+	servers.push(mock.server)
+
+	const inst = new Instance('test')
+	instances.push(inst)
+	await inst.init({ host: '127.0.0.1', port, firmware: 'awtrixng', user: 'admin' }, true, { pass: 's3cret' })
+	assert.equal(inst.status, 'ok')
+
+	await inst.configUpdated({ host: '127.0.0.1', port, firmware: 'awtrixng', user: 'admin' }, { pass: 'wrong' })
+	assert.equal(inst.status, 'bad_config')
+	assert.match(inst.statusMessage, /Wrong username or password/)
+
+	const old = new Instance('test')
+	instances.push(old)
+	await old.init({ host: '127.0.0.1', port, firmware: 'auto', user: 'admin' }, false, { pass: 's3cret' })
+	assert.equal(old.savedConfig.firmware, 'awtrixng')
+	assert.deepEqual(old.savedSecrets, { pass: 's3cret' }, 'secrets saved alongside the config')
+})
+
+test('Connection torn down while connecting: no driver or timers left behind', async () => {
+	const mock = createMockClock({ flavour: 'ng', quiet: true })
+	const port = await listen(mock.server)
+	servers.push(mock.server)
+	const config = { host: '127.0.0.1', port, firmware: 'awtrixng' }
+
+	// destroy() during connect()
+	const inst = new Instance('test')
+	instances.push(inst)
+	const connecting = inst.init(config, true, {})
+	await inst.destroy()
+	await connecting
+	assert.equal(inst.driver, null)
+	assert.equal(inst.pollTimer, undefined, 'polling never started')
+
+	// configUpdated() during connect(): the newer connection wins and keeps its driver
+	const re = new Instance('test')
+	instances.push(re)
+	const first = re.init(config, true, {})
+	const firstDriver = re.driver
+	const second = re.configUpdated({ ...config, pollInterval: 2 }, {})
+	await Promise.all([first, second])
+	assert.ok(re.driver && re.driver !== firstDriver)
+	assert.equal(re.status, 'ok')
+})
+
+test('Polling never overlaps, even when the clock answers slowly', async () => {
+	const mock = createMockClock({ flavour: 'ng', quiet: true })
+	const port = await listen(mock.server)
+	servers.push(mock.server)
+	const inst = new Instance('test')
+	instances.push(inst)
+	await inst.init({ host: '127.0.0.1', port, firmware: 'awtrixng', pollInterval: 1 }, true, {})
+
+	let inFlight = 0
+	let most = 0
+	let calls = 0
+	inst.driver.poll = async () => {
+		calls++
+		most = Math.max(most, ++inFlight)
+		await wait(1500) // slower than the poll interval
+		inFlight--
+		return inst.deviceState
+	}
+	await wait(4200)
+	assert.ok(calls >= 2, `polled ${calls} times`)
+	assert.equal(most, 1)
+})
+
+test('Reconfiguring clears a pending message timer', async () => {
+	const { inst } = await setup('ng')
+	inst.messageShown('Hello', 200, 'Time')
+	await inst.configUpdated({ ...inst.config }, {})
+	assert.equal(inst.message, null)
+	inst.onScreen = 'Other'
+	await wait(300)
+	assert.equal(inst.onScreen, 'Other', 'the old message did not fire against the new connection')
+})
